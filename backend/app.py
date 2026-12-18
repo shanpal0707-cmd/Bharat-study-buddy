@@ -6,13 +6,12 @@ import re
 import time
 import secrets
 import smtplib
-import socket
-import requests
-from datetime import timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from html import escape
 from functools import wraps
+import base64
+from io import BytesIO
 
 from flask import Flask, request, jsonify, session
 from flask_cors import CORS
@@ -21,20 +20,20 @@ from dotenv import load_dotenv
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from PIL import Image
-from google import genai
+
 
 from video_processor import transcribe_video
 from pdf_processor import extract_pdf_text
 from ppt_processor import extract_ppt_text
 from knowledge_base import save_knowledge_base, search_knowledge
-from database import init_database, get_connection, ensure_database, get_database_path
+from database import init_database, get_connection
 
 
 # =========================================================
 # CONFIGURATION
 # =========================================================
 
-ROOT_FOLDER = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT_FOLDER = os.path.dirname(os.path.dirname(__file__))
 
 load_dotenv(os.path.join(ROOT_FOLDER, ".env"))
 
@@ -45,9 +44,6 @@ client = OpenAI(
 
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 
 app = Flask(__name__)
 
@@ -56,35 +52,18 @@ app.config["SECRET_KEY"] = os.getenv("FLASK_SECRET_KEY")
 if not app.config["SECRET_KEY"]:
     raise RuntimeError("FLASK_SECRET_KEY is missing from .env")
 
-IS_PRODUCTION = (
-    os.getenv("RENDER") is not None
-    or os.getenv("FLASK_ENV") == "production"
-    or os.getenv("ENV") == "production"
-    or os.getenv("SESSION_COOKIE_SECURE", "").lower() in ("true", "1")
-)
-
 app.config["SESSION_COOKIE_HTTPONLY"] = True
-if IS_PRODUCTION:
-    app.config["SESSION_COOKIE_SAMESITE"] = "None"
-    app.config["SESSION_COOKIE_SECURE"] = True
-else:
-    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-    app.config["SESSION_COOKIE_SECURE"] = False  # Local development
-
-app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = False  # Local development only
 
 CORS(
     app,
     supports_credentials=True,
-    origins=[
-        "https://bharat-study-buddy.vercel.app",
-        "http://127.0.0.1:5500",
-        "http://127.0.0.1:5501",
+    origins=["http://127.0.0.1:5500",
+             "http://127.0.0.1:5501",
         "http://localhost:5500",
         "http://localhost:5501",
-        "http://127.0.0.1:8000",
-        "http://localhost:8000",
-    ]
+        ]
 )
 
 # Guru AI Voice Assistant Blueprint
@@ -94,13 +73,6 @@ app.register_blueprint(guru_bp)
 # Paper Analyzer AI Blueprint
 from paper_analyzer_routes import paper_analyzer_bp
 app.register_blueprint(paper_analyzer_bp)
-
-# Initialize SQLite database immediately upon startup (ensures tables exist under Gunicorn/Render & local dev)
-try:
-    init_database()
-    app.logger.info("Database initialized successfully at: %s", get_database_path())
-except Exception as _db_init_err:
-    app.logger.error("Failed to initialize database on app startup: %s", _db_init_err, exc_info=True)
 
 UPLOAD_FOLDER = os.path.join(ROOT_FOLDER, "data", "uploads")
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
@@ -453,42 +425,67 @@ ALLOWED_DIAGRAM_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_DIAGRAM_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
 
+
 def generate_diagram_explanation(image, question):
-    if not gemini_client:
-        raise RuntimeError("GEMINI_API_KEY is not configured on the server.")
+    if not os.getenv("GROQ_API_KEY"):
+        raise RuntimeError("GROQ_API_KEY is not configured on the server.")
 
-    user_query = question.strip() if question and question.strip() else "Please explain this diagram step by step, identify its components, and explain how it works."
+    user_query = (
+        question.strip()
+        if question and question.strip()
+        else "Please explain this diagram step by step, identify its components, and explain how it works."
+    )
 
-    candidate_models = ["gemini-3-flash-preview", "gemini-flash-lite-latest", "gemini-3.5-flash-lite", GEMINI_MODEL]
-    seen = set()
-    models_to_try = [m for m in candidate_models if not (m in seen or seen.add(m))]
+    # Convert uploaded PIL image into base64 JPEG
+    image_buffer = BytesIO()
+    image.convert("RGB").save(
+        image_buffer,
+        format="JPEG",
+        quality=90
+    )
 
-    last_error = None
-    for model_name in models_to_try:
-        for attempt in range(2):
-            try:
-                response = gemini_client.models.generate_content(
-                    model=model_name,
-                    contents=[
-                        image,
-                        DIAGRAM_SYSTEM_PROMPT,
-                        f"Student Question: {user_query}"
+    base64_image = base64.b64encode(
+        image_buffer.getvalue()
+    ).decode("utf-8")
+
+    try:
+        response = client.chat.completions.create(
+            model="qwen/qwen3.8-27b",
+            messages=[
+                {
+                    "role": "system",
+                    "content": DIAGRAM_SYSTEM_PROMPT
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": f"Student Question: {user_query}"
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:image/jpeg;base64,{base64_image}"
+                            }
+                        }
                     ]
-                )
-                if response and response.text:
-                    return response.text
-            except Exception as err:
-                last_error = err
-                err_str = str(err).upper()
-                if "503" in err_str or "UNAVAILABLE" in err_str or "DEMAND" in err_str:
-                    time.sleep(1)
-                    continue
-                else:
-                    break
+                }
+            ],
+            temperature=0.2,
+            max_completion_tokens=4096
+        )
 
-    if last_error:
-        raise last_error
-    raise RuntimeError("Failed to generate diagram explanation. Please try again.")
+        explanation = response.choices[0].message.content
+
+        if not explanation:
+            raise RuntimeError("Groq returned an empty diagram explanation.")
+
+        return explanation
+
+    except Exception as error:
+        print("GROQ DIAGRAM ERROR:", repr(error))
+        raise
 
 
 @app.route("/api/ask/diagram", methods=["POST"])
@@ -869,10 +866,21 @@ STUDY MATERIAL:
 # =========================================================
 
 def send_otp_email(to_email, recipient_name, otp):
-    """Sends OTP verification email using Resend HTTPS API as primary provider,
-    with Gmail/SMTP as fallback if Resend is unavailable.
-    Never exposes passwords or API keys in logs.
-    """
+    mail_server = os.getenv("MAIL_SERVER", "smtp.gmail.com").strip()
+    mail_port = int(os.getenv("MAIL_PORT", "587").strip() or 587)
+    mail_use_tls = os.getenv("MAIL_USE_TLS", "true").strip().lower() in ("true", "1", "yes")
+    mail_username = os.getenv("MAIL_USERNAME", "").strip()
+    mail_password = os.getenv("MAIL_PASSWORD", "").strip()
+    mail_sender = os.getenv("MAIL_DEFAULT_SENDER", "").strip() or mail_username
+
+    if not mail_username or not mail_password:
+        raise ValueError("Email credentials not configured")
+
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = "Bharat Study Buddy - Email Verification Code"
+    msg["From"] = f"Bharat Study Buddy <{mail_sender}>" if mail_sender else mail_username
+    msg["To"] = to_email
+
     text_content = (
         f"Hello {recipient_name},\n\n"
         f"Your Bharat Study Buddy verification code is: {otp}\n\n"
@@ -891,130 +899,14 @@ def send_otp_email(to_email, recipient_name, otp):
         f"</div>"
     )
 
-    # =========================================================
-    # 1. PRIMARY: Resend API (HTTPS port 443 - reliable on cloud hosts)
-    # =========================================================
-    resend_api_key = os.getenv("RESEND_API_KEY", "").strip().strip("'\"")
-    resend_from = os.getenv("RESEND_FROM_EMAIL", "onboarding@resend.dev").strip().strip("'\"")
-    resend_error = None
+    msg.attach(MIMEText(text_content, "plain", "utf-8"))
+    msg.attach(MIMEText(html_content, "html", "utf-8"))
 
-    if resend_api_key:
-        try:
-            resp = requests.post(
-                "https://api.resend.com/emails",
-                headers={
-                    "Authorization": f"Bearer {resend_api_key}",
-                    "Content-Type": "application/json"
-                },
-                json={
-                    "from": f"Bharat Study Buddy <{resend_from}>",
-                    "to": [to_email],
-                    "subject": "Bharat Study Buddy - Email Verification Code",
-                    "text": text_content,
-                    "html": html_content
-                },
-                timeout=12
-            )
-            if resp.status_code in (200, 201):
-                app.logger.info("OTP verification email sent successfully via Resend API.")
-                return
-            else:
-                resend_error = f"HTTP {resp.status_code}"
-                app.logger.warning("Resend API response: %s. Attempting fallback...", resp.status_code)
-        except Exception as res_exc:
-            resend_error = type(res_exc).__name__
-            app.logger.warning("Resend API error (%s). Attempting fallback...", type(res_exc).__name__)
-
-    # =========================================================
-    # 2. FALLBACK: Gmail / Custom SMTP
-    # =========================================================
-    mail_username = (
-        os.getenv("MAIL_USERNAME")
-        or os.getenv("SMTP_USER")
-        or os.getenv("SMTP_USERNAME")
-        or os.getenv("EMAIL_USER")
-        or ""
-    ).strip().strip("'\"")
-
-    mail_password = (
-        os.getenv("MAIL_PASSWORD")
-        or os.getenv("SMTP_PASSWORD")
-        or os.getenv("SMTP_PASS")
-        or os.getenv("EMAIL_PASSWORD")
-        or ""
-    ).strip().strip("'\"")
-
-    mail_server = (
-        os.getenv("MAIL_SERVER")
-        or os.getenv("SMTP_SERVER")
-        or os.getenv("SMTP_HOST")
-        or "smtp.gmail.com"
-    ).strip().strip("'\"")
-
-    port_str = (
-        os.getenv("MAIL_PORT")
-        or os.getenv("SMTP_PORT")
-        or "587"
-    ).strip().strip("'\"")
-    mail_port = int(port_str) if port_str.isdigit() else 587
-
-    mail_use_tls = (
-        os.getenv("MAIL_USE_TLS")
-        or os.getenv("SMTP_USE_TLS")
-        or "true"
-    ).strip().lower() in ("true", "1", "yes")
-
-    mail_use_ssl = (
-        os.getenv("MAIL_USE_SSL")
-        or os.getenv("SMTP_USE_SSL")
-        or ("true" if mail_port == 465 else "false")
-    ).strip().lower() in ("true", "1", "yes")
-
-    mail_sender = (
-        os.getenv("MAIL_DEFAULT_SENDER")
-        or os.getenv("SMTP_FROM")
-        or os.getenv("MAIL_FROM")
-        or mail_username
-    ).strip().strip("'\"")
-
-    # Strip whitespace from Gmail app passwords
-    if "gmail.com" in mail_server.lower() and mail_password:
-        mail_password = mail_password.replace(" ", "")
-
-    if mail_username and mail_password:
-        try:
-            msg = MIMEMultipart("alternative")
-            msg["Subject"] = "Bharat Study Buddy - Email Verification Code"
-            msg["From"] = f"Bharat Study Buddy <{mail_sender}>" if mail_sender else mail_username
-            msg["To"] = to_email
-            msg.attach(MIMEText(text_content, "plain", "utf-8"))
-            msg.attach(MIMEText(html_content, "html", "utf-8"))
-
-            if mail_use_ssl or mail_port == 465:
-                with smtplib.SMTP_SSL(mail_server, mail_port, timeout=12) as server:
-                    server.login(mail_username, mail_password)
-                    server.send_message(msg)
-                    app.logger.info("OTP verification email sent successfully via SMTP SSL.")
-                    return
-            else:
-                with smtplib.SMTP(mail_server, mail_port, timeout=12) as server:
-                    if mail_use_tls:
-                        server.starttls()
-                    server.login(mail_username, mail_password)
-                    server.send_message(msg)
-                    app.logger.info("OTP verification email sent successfully via SMTP TLS.")
-                    return
-        except Exception as smtp_exc:
-            app.logger.warning("SMTP fallback failed: %s", type(smtp_exc).__name__)
-            if resend_error:
-                raise RuntimeError(f"Email delivery failed via Resend ({resend_error}) and SMTP ({type(smtp_exc).__name__})")
-            raise
-
-    # If Resend failed and no SMTP was configured
-    if resend_error:
-        raise RuntimeError(f"Resend API email delivery failed ({resend_error}) and SMTP is not configured.")
-
-    raise ValueError("Neither RESEND_API_KEY nor SMTP credentials (MAIL_USERNAME/MAIL_PASSWORD) are configured.")
+    with smtplib.SMTP(mail_server, mail_port, timeout=15) as server:
+        if mail_use_tls:
+            server.starttls()
+        server.login(mail_username, mail_password)
+        server.send_message(msg)
 
 
 @app.route("/api/auth/send-otp", methods=["POST"])
@@ -1046,33 +938,14 @@ def send_signup_otp():
         }), 400
 
     dev_mode = os.getenv("OTP_DEV_MODE", "false").strip().lower() == "true"
-    mail_username = (
-        os.getenv("MAIL_USERNAME")
-        or os.getenv("SMTP_USER")
-        or os.getenv("SMTP_USERNAME")
-        or os.getenv("EMAIL_USER")
-        or ""
-    ).strip()
-    mail_password = (
-        os.getenv("MAIL_PASSWORD")
-        or os.getenv("SMTP_PASSWORD")
-        or os.getenv("SMTP_PASS")
-        or os.getenv("EMAIL_PASSWORD")
-        or ""
-    ).strip()
-    resend_api_key = os.getenv("RESEND_API_KEY", "").strip()
+    mail_username = os.getenv("MAIL_USERNAME", "").strip()
+    mail_password = os.getenv("MAIL_PASSWORD", "").strip()
 
-    has_email_service = bool((mail_username and mail_password) or resend_api_key)
-
-    if not dev_mode and not has_email_service:
+    if not dev_mode and (not mail_username or not mail_password):
         return jsonify({
             "success": False,
-            "message": (
-                "Email verification is not configured on Render. "
-                "Please configure MAIL_USERNAME and MAIL_PASSWORD (or RESEND_API_KEY) "
-                "in Render Environment Variables."
-            )
-        }), 503
+            "message": "Email service is not configured. Check the server .env file."
+        }), 500
 
     connection = get_connection()
     now = int(time.time())
@@ -1113,34 +986,22 @@ def send_signup_otp():
                 send_otp_email(email, name, otp)
                 success_message = "Verification code sent to your email."
             except smtplib.SMTPAuthenticationError:
-                app.logger.error("SMTP Authentication Error: Invalid Gmail/mail credentials.")
+                print("SMTP AUTHENTICATION ERROR: Invalid Gmail credentials.")
                 return jsonify({
                     "success": False,
-                    "message": "Email authentication failed. Please verify your Gmail App Password."
+                    "message": "Email authentication failed. Please check your Gmail App Password."
                 }), 502
             except smtplib.SMTPRecipientsRefused:
-                app.logger.error("SMTP Recipient Error: Recipient address rejected.")
+                print("SMTP RECIPIENT ERROR: Recipient address rejected.")
                 return jsonify({
                     "success": False,
                     "message": "Recipient email address was rejected by the mail server."
                 }), 400
-            except (smtplib.SMTPConnectError, socket.timeout, TimeoutError, OSError) as net_err:
-                app.logger.error("Email Connection Error: %s", type(net_err).__name__)
-                return jsonify({
-                    "success": False,
-                    "message": "Outbound email connection failed. Cloud hosts like Render may block SMTP port 587; please configure RESEND_API_KEY in Render."
-                }), 502
-            except RuntimeError as run_err:
-                app.logger.error("Email Delivery Failure: %s", run_err)
-                return jsonify({
-                    "success": False,
-                    "message": "Email delivery failed. Please verify your RESEND_API_KEY in Render Environment Variables."
-                }), 502
             except Exception as error:
-                app.logger.error("EMAIL SEND ERROR: %s", type(error).__name__)
+                print("SMTP EMAIL ERROR:", type(error).__name__)
                 return jsonify({
                     "success": False,
-                    "message": "Failed to send verification email. Please check server email settings."
+                    "message": "Failed to send verification email. Please try again."
                 }), 502
 
         connection.execute("""
@@ -1291,97 +1152,6 @@ def verify_signup_otp():
 
 
 # =========================================================
-# DIRECT SIGNUP (NO OTP)
-# =========================================================
-
-@app.route("/api/auth/signup", methods=["POST"])
-def direct_signup():
-    data = request.get_json(silent=True) or {}
-
-    name = str(data.get("name", "")).strip()
-    email = str(data.get("email", "")).strip().lower()
-    password = data.get("password", "")
-
-    if not name or not email or not isinstance(password, str) or not password:
-        return jsonify({
-            "success": False,
-            "message": "Full name, email address, and password are required."
-        }), 400
-
-    if len(name) > 100:
-        return jsonify({
-            "success": False,
-            "message": "Full name must be under 100 characters."
-        }), 400
-
-    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
-        return jsonify({
-            "success": False,
-            "message": "Please enter a valid email address."
-        }), 400
-
-    if len(password) < 8:
-        return jsonify({
-            "success": False,
-            "message": "Password must be at least 8 characters long."
-        }), 400
-
-    connection = get_connection()
-
-    try:
-        existing = connection.execute(
-            "SELECT id FROM users WHERE email = ?", (email,)
-        ).fetchone()
-
-        if existing:
-            return jsonify({
-                "success": False,
-                "message": "This email is already registered. Please log in."
-            }), 409
-
-        cursor = connection.execute(
-            "INSERT INTO users (name, email, password) VALUES (?, ?, ?)",
-            (name, email, generate_password_hash(password))
-        )
-        user_id = cursor.lastrowid
-        connection.commit()
-
-        session.clear()
-        session.permanent = True
-        session["user_id"] = user_id
-        session["user_name"] = name
-        session["user_email"] = email
-
-        return jsonify({
-            "success": True,
-            "message": "Account created successfully! Redirecting to dashboard...",
-            "user": {
-                "id": user_id,
-                "name": name,
-                "email": email
-            }
-        }), 201
-
-    except sqlite3.IntegrityError:
-        connection.rollback()
-        return jsonify({
-            "success": False,
-            "message": "This email is already registered. Please log in."
-        }), 409
-
-    except Exception as error:
-        connection.rollback()
-        app.logger.error("DIRECT SIGNUP ERROR: %s", error, exc_info=True)
-        return jsonify({
-            "success": False,
-            "message": "Could not create account. Please try again."
-        }), 500
-
-    finally:
-        connection.close()
-
-
-# =========================================================
 # LOGIN
 # =========================================================
 
@@ -1398,31 +1168,15 @@ def login():
             "message": "Email and password are required."
         }), 400
 
-    user = None
+    connection = get_connection()
+
     try:
-        connection = get_connection()
-        try:
-            user = connection.execute(
-                "SELECT id, name, email, password FROM users WHERE email = ?",
-                (email,)
-            ).fetchone()
-        finally:
-            connection.close()
-    except sqlite3.OperationalError as db_err:
-        if "no such table" in str(db_err).lower():
-            app.logger.warning("Users table missing during login: %s. Reinitializing database...", db_err)
-            init_database()
-            connection = get_connection()
-            try:
-                user = connection.execute(
-                    "SELECT id, name, email, password FROM users WHERE email = ?",
-                    (email,)
-                ).fetchone()
-            finally:
-                connection.close()
-        else:
-            app.logger.error("Database query error during login: %s", db_err, exc_info=True)
-            raise
+        user = connection.execute(
+            "SELECT id, name, email, password FROM users WHERE email = ?",
+            (email,)
+        ).fetchone()
+    finally:
+        connection.close()
 
     if user is None or not check_password_hash(user["password"], password):
         return jsonify({
@@ -1431,7 +1185,6 @@ def login():
         }), 401
 
     session.clear()
-    session.permanent = True
     session["user_id"] = user["id"]
     session["user_name"] = user["name"]
     session["user_email"] = user["email"]
