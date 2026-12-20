@@ -53,8 +53,8 @@ if not app.config["SECRET_KEY"]:
     raise RuntimeError("FLASK_SECRET_KEY is missing from .env")
 
 app.config["SESSION_COOKIE_HTTPONLY"] = True
-app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-app.config["SESSION_COOKIE_SECURE"] = False  # Local development only
+app.config["SESSION_COOKIE_SAMESITE"] = "None"
+app.config["SESSION_COOKIE_SECURE"] = True  # Local development only
 
 CORS(
     app,
