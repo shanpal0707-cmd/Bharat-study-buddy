@@ -208,7 +208,18 @@ def tts_stream():
                 "success": False,
                 "message": "Text parameter is required."
             }), 400
+        # Remove emojis and special characters before speech
+        text = "".join(
+            char if char.isalnum() or char.isspace() else " "
+            for char in text
+        )
+        text = " ".join(text.split())
 
+        if not text:
+            return jsonify({
+                "success": False,
+                "message": "No readable text to speak."
+            }), 400
         audio_bytes = synthesize_speech(text, lang=lang)
 
         return Response(
