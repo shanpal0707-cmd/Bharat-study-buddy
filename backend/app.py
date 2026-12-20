@@ -1151,6 +1151,99 @@ def verify_signup_otp():
     finally:
         connection.close()
 
+# =========================================================
+# DIRECT SIGNUP (NO OTP)
+# =========================================================
+
+@app.route("/api/auth/signup", methods=["POST"])
+def direct_signup():
+    data = request.get_json(silent=True) or {}
+
+    name = str(data.get("name", "")).strip()
+    email = str(data.get("email", "")).strip().lower()
+    password = data.get("password", "")
+
+    if not name or not email or not isinstance(password, str):
+        return jsonify({
+            "success": False,
+            "message": "Name, email and password are required."
+        }), 400
+
+    if len(name) > 100 or not re.fullmatch(
+        r"[^@\s]+@[^@\s]+\.[^@\s]+", email
+    ):
+        return jsonify({
+            "success": False,
+            "message": "Please enter a valid name and email."
+        }), 400
+
+    if len(password) < 8:
+        return jsonify({
+            "success": False,
+            "message": "Password must be at least 8 characters."
+        }), 400
+
+    connection = get_connection()
+
+    try:
+        existing = connection.execute(
+            "SELECT id FROM users WHERE email = ?",
+            (email,)
+        ).fetchone()
+
+        if existing:
+            return jsonify({
+                "success": False,
+                "message": "This email is already registered. Please log in."
+            }), 409
+
+        cursor = connection.execute("""
+            INSERT INTO users (name, email, password)
+            VALUES (?, ?, ?)
+        """, (
+            name,
+            email,
+            generate_password_hash(password)
+        ))
+
+        connection.commit()
+
+        user_id = cursor.lastrowid
+
+        session.clear()
+        session["user_id"] = user_id
+        session["user_name"] = name
+        session["user_email"] = email
+
+        return jsonify({
+            "success": True,
+            "message": "Account created successfully!",
+            "user": {
+                "id": user_id,
+                "name": name,
+                "email": email
+            }
+        }), 201
+
+    except sqlite3.IntegrityError:
+        connection.rollback()
+        return jsonify({
+            "success": False,
+            "message": "This email is already registered. Please log in."
+        }), 409
+
+    except Exception as error:
+        connection.rollback()
+        print("DIRECT SIGNUP ERROR:", error)
+        return jsonify({
+            "success": False,
+            "message": "Account creation failed. Please try again."
+        }), 500
+
+    finally:
+        connection.close()
+        
+
 
 # =========================================================
 # LOGIN
